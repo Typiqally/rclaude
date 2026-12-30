@@ -54,6 +54,12 @@ fn collection_path(base: &str, limit: usize, sort: Option<&str>, cursor: Option<
     }
     format!("{base}?{}", query.finish())
 }
+fn history_error(error: ErrorCode) -> ErrorCode {
+    match error {
+        ErrorCode::TooLarge => ErrorCode::HistoryUpstreamTooLarge,
+        other => other,
+    }
+}
 fn sequence(row: &Value) -> Result<u64, ErrorCode> {
     row["sequence_num"]
         .as_u64()
@@ -258,7 +264,7 @@ impl Client {
         session: &str,
     ) -> Result<crate::history::HistorySnapshot, ErrorCode> {
         let session = session_reference(session)?;
-        let value = self.session(&session).await?;
+        let value = self.session(&session).await.map_err(history_error)?;
         let metadata = value
             .get("response_shape")
             .or_else(|| value.get("session"))
@@ -271,7 +277,8 @@ impl Client {
                 &collection_path(&base, 1, Some("desc"), None),
                 None,
             )
-            .await?;
+            .await
+            .map_err(history_error)?;
         reject_truncated(&latest)?;
         let newest = latest["data"]
             .as_array()
@@ -297,7 +304,8 @@ impl Client {
                     &collection_path(&base, 100, Some("asc"), cursor.as_deref()),
                     None,
                 )
-                .await?;
+                .await
+                .map_err(history_error)?;
             reject_truncated(&page)?;
             let rows = page["data"]
                 .as_array()
@@ -313,7 +321,7 @@ impl Client {
                 last = seq;
                 count += 1;
                 if count > 100_000 {
-                    return Err(ErrorCode::TooLarge);
+                    return Err(ErrorCode::HistorySnapshotTooLarge);
                 }
                 if let Some(event) = crate::history::canonical_event(row)? {
                     if !ids.insert(
@@ -326,7 +334,7 @@ impl Client {
                     }
                     bytes += event.to_string().len();
                     if bytes > 16 * 1024 * 1024 {
-                        return Err(ErrorCode::TooLarge);
+                        return Err(ErrorCode::HistorySnapshotTooLarge);
                     }
                     events.push(event);
                 }

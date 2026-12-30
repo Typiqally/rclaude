@@ -198,7 +198,7 @@ impl State {
                 }
                 self.handshaken = true;
                 Ok(
-                    json!({"capabilities":{"uploads":true,"sessionDiscovery":true,"history":true,"transcript":true,"interrupt":true,"createSession":true},"maximumFrameBytes":protocol::MAX_FRAME_BYTES,"chunkBytes":CHUNK_BYTES}),
+                    json!({"capabilities":{"uploads":true,"sessionDiscovery":true,"history":true,"historyChunks":true,"transcript":true,"interrupt":true,"createSession":true},"maximumFrameBytes":protocol::MAX_FRAME_BYTES,"chunkBytes":CHUNK_BYTES}),
                 )
             }
             BrokerRequest::AuthStatus { .. } => {
@@ -221,16 +221,22 @@ impl State {
                 session_id,
                 cursor,
                 limit,
+                history_chunks,
                 ..
             } => {
                 self.require_session(&session_id)?;
-                match cursor {
-                    Some(cursor) => self.history.page(&session_id, &cursor, limit),
-                    None => self.history.start(
-                        &session_id,
-                        client.history_snapshot(&session_id).await?,
-                        limit,
-                    ),
+                if let Some(cursor) = cursor {
+                    return if history_chunks {
+                        self.history.page_chunked(&session_id, &cursor, limit)
+                    } else {
+                        self.history.page(&session_id, &cursor, limit)
+                    };
+                }
+                let snapshot = client.history_snapshot(&session_id).await?;
+                if history_chunks {
+                    self.history.start_chunked(&session_id, snapshot, limit)
+                } else {
+                    self.history.start(&session_id, snapshot, limit)
                 }
             }
             BrokerRequest::OpenSession { session_id, .. } => {
@@ -506,7 +512,10 @@ mod tests {
                     }
                     3 => {
                         assert!(headers.contains("limit=100&sort_order=asc"));
-                        json!({"data":[event("old-question",3,"user")],"next_cursor":"provider-secret-cursor"}).to_string()
+                        let mut question = event("old-question", 3, "user");
+                        question["payload"]["message"]["content"] = json!("🍏x".repeat(32_000));
+                        json!({"data":[question],"next_cursor":"provider-secret-cursor"})
+                            .to_string()
                     }
                     4 => {
                         assert!(headers.contains("cursor=provider-secret-cursor"));
@@ -561,7 +570,8 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let request =
             |value: Value| protocol::decode_request(&serde_json::to_vec(&value).unwrap()).unwrap();
-        state.handle(&client,request(json!({"version":1,"id":1,"type":"handshake","minimumVersion":1,"maximumVersion":1})),&tx).await.unwrap();
+        let hello = state.handle(&client,request(json!({"version":1,"id":1,"type":"handshake","minimumVersion":1,"maximumVersion":1})),&tx).await.unwrap();
+        assert_eq!(hello["capabilities"]["historyChunks"], true);
         let opened = state
             .handle(
                 &client,
@@ -573,14 +583,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(opened["sessionId"], "cse_original");
-        let first=state.handle(&client,request(json!({"version":1,"id":3,"type":"read_history","sessionId":"cse_original","cursor":null,"limit":1})),&tx).await.unwrap();
-        assert_eq!(first["throughSequence"], 7);
-        assert!(!first.to_string().contains("provider-secret-cursor"));
-        let second=state.handle(&client,request(json!({"version":1,"id":4,"type":"read_history","sessionId":"cse_original","cursor":first["nextCursor"],"limit":1})),&tx).await.unwrap();
-        assert_eq!(second["events"][0]["id"], "old-answer");
-        assert_eq!(second["throughSequence"], 7);
-        state.handle(&client,request(json!({"version":1,"id":5,"type":"subscribe","sessionId":"cse_original","afterSequence":7})),&tx).await.unwrap();
-        let sent=state.handle(&client,request(json!({"version":1,"id":6,"type":"send_turn","sessionId":"cse_original","messageId":message,"prompt":"continue"})),&tx).await.unwrap();
+        let mut cursor = Value::Null;
+        let mut data = Vec::new();
+        for id in 3..10 {
+            let page=state.handle(&client,request(json!({"version":1,"id":id,"type":"read_history","sessionId":"cse_original","cursor":cursor,"limit":1,"historyChunks":true})),&tx).await.unwrap();
+            assert_eq!(page["throughSequence"], 7);
+            assert!(!page.to_string().contains("provider-secret-cursor"));
+            cursor = page["nextCursor"].clone();
+            if let Some(chunk) = page.get("eventChunk") {
+                assert_eq!(chunk["offset"], data.len());
+                data.extend(STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap());
+            } else {
+                assert_eq!(page["events"][0]["id"], "old-answer");
+                assert!(cursor.is_null());
+                break;
+            }
+        }
+        assert!(cursor.is_null());
+        let original: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(
+            original["payload"]["message"]["content"],
+            "🍏x".repeat(32_000)
+        );
+        state.handle(&client,request(json!({"version":1,"id":10,"type":"subscribe","sessionId":"cse_original","afterSequence":7})),&tx).await.unwrap();
+        let sent=state.handle(&client,request(json!({"version":1,"id":11,"type":"send_turn","sessionId":"cse_original","messageId":message,"prompt":"continue"})),&tx).await.unwrap();
         assert_eq!(sent["messageId"], message);
         assert_eq!(sent["sessionId"], "cse_original");
         for sequence in [9, 10, 11] {
@@ -595,7 +621,7 @@ mod tests {
         state
             .handle(
                 &client,
-                request(json!({"version":1,"id":7,"type":"interrupt","sessionId":"cse_original"})),
+                request(json!({"version":1,"id":12,"type":"interrupt","sessionId":"cse_original"})),
                 &tx,
             )
             .await
@@ -604,7 +630,7 @@ mod tests {
             .handle(
                 &client,
                 request(
-                    json!({"version":1,"id":8,"type":"close_session","sessionId":"cse_original"}),
+                    json!({"version":1,"id":13,"type":"close_session","sessionId":"cse_original"}),
                 ),
                 &tx,
             )
