@@ -3,6 +3,7 @@ use rclaude::history::{
 };
 use rclaude::protocol::{ErrorCode, MAX_FRAME_BYTES, decode_request};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 fn row(id: &str, sequence: u64, source: &str, kind: &str, content: Value) -> Value {
     json!({"id":id,"sequence_num":sequence,"source":source,"created_at":"2026-10-09T10:00:00Z","payload":{"type":kind,"uuid":id,"message":{"role":kind,"content":content}},"accessToken":"must-not-cross"})
@@ -185,4 +186,76 @@ fn pages_fit_the_frame_budget_without_silently_truncating_large_events() {
         .page(first["nextCursor"].as_str().unwrap(), 1)
         .unwrap();
     assert_eq!(second["sessions"][0]["id"], "cse_b");
+}
+
+#[test]
+fn accepts_chunk_negotiation_without_changing_legacy_requests() {
+    let request = json!({"version":1,"id":2,"type":"read_history","sessionId":"cse_original","cursor":null,"limit":100,"historyChunks":true});
+    assert!(decode_request(&serde_json::to_vec(&request).unwrap()).is_ok());
+}
+
+#[test]
+fn chunks_reassemble_unicode_without_gaps_or_crossing_snapshot_boundaries() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut store = HistoryPages::default();
+    let large = canonical_event(&row("été", 4, "web", "user", json!("🍏x".repeat(32_000))))
+        .unwrap()
+        .unwrap();
+    let tail = canonical_event(&row("tail", 5, "web", "user", json!("after")))
+        .unwrap()
+        .unwrap();
+    let mut page = store
+        .start_chunked(
+            "cse_original",
+            HistorySnapshot {
+                events: vec![tail.clone(), large.clone(), tail.clone()],
+                active: true,
+                through_sequence: 8,
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(page["events"], json!([tail]));
+    let mut bytes = Vec::new();
+    while let Some(cursor) = page["nextCursor"].as_str() {
+        assert!(store.page("cse_original", cursor, 100).is_err());
+        assert!(store.page_chunked("cse_other", cursor, 100).is_err());
+        page = store.page_chunked("cse_original", cursor, 100).unwrap();
+        assert_eq!(page["active"], true);
+        assert_eq!(page["throughSequence"], 8);
+        assert!(
+            json!({"version":1,"id":u64::MAX,"type":"response","result":page})
+                .to_string()
+                .len()
+                < MAX_FRAME_BYTES
+        );
+        if let Some(chunk) = page.get("eventChunk") {
+            assert_eq!(page["events"], json!([]));
+            assert_eq!(chunk["id"], "été");
+            assert_eq!(
+                chunk["sha256"],
+                format!("{:x}", Sha256::digest(large.to_string().as_bytes()))
+            );
+            assert_eq!(chunk["offset"], bytes.len());
+            assert_eq!(chunk["byteLength"], large.to_string().len());
+            bytes.extend(STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap());
+        }
+    }
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), large);
+    assert_eq!(page["events"], json!([tail]));
+}
+
+#[test]
+fn chunking_still_rejects_excessive_snapshots() {
+    let mut store = HistoryPages::default();
+    let result = store.start_chunked(
+        "cse_original",
+        HistorySnapshot {
+            events: vec![json!({"id":"big","text":"x".repeat(16*1024*1024)})],
+            active: false,
+            through_sequence: 1,
+        },
+        1,
+    );
+    assert_eq!(result.unwrap_err(), ErrorCode::HistorySnapshotTooLarge);
 }

@@ -1,6 +1,9 @@
 //! Whitelisted native metadata and bounded immutable history/discovery snapshots.
+use crate::protocol::CHUNK_BYTES;
 use crate::protocol::{ErrorCode, MAX_FRAME_BYTES, bounded, session_reference};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
 pub(crate) fn timestamp(value: &Value) -> Result<i64, ErrorCode> {
@@ -126,10 +129,27 @@ pub struct HistorySnapshot {
     pub active: bool,
     pub through_sequence: u64,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageKind {
+    Sessions,
+    Events,
+    ChunkedEvents,
+}
+
+enum Row {
+    Whole(Value),
+    Large {
+        id: String,
+        digest: String,
+        data: Vec<u8>,
+    },
+}
+
 struct Snapshot {
+    kind: PageKind,
     key: String,
     owner: String,
-    rows: Vec<Value>,
+    rows: Vec<Row>,
     active: bool,
     through: u64,
     bytes: usize,
@@ -147,24 +167,51 @@ impl Pages {
         active: bool,
         through: u64,
         limit: usize,
-        kind: &str,
+        kind: PageKind,
     ) -> Result<Value, ErrorCode> {
-        let bytes = serde_json::to_vec(&rows)
-            .map_err(|_| ErrorCode::IncompatibleVersion)?
-            .len();
-        if rows.len() > 100_000 || bytes > 16 * 1024 * 1024 {
-            return Err(ErrorCode::TooLarge);
+        let size_error = if kind == PageKind::Sessions {
+            ErrorCode::TooLarge
+        } else {
+            ErrorCode::HistorySnapshotTooLarge
+        };
+        if rows.len() > 100_000 {
+            return Err(size_error);
+        }
+        // Charge the exact canonical array size once. Keep large rows in their
+        // encoded form so every fragment only visits its own bytes.
+        let mut bytes = 2 + rows.len().saturating_sub(1);
+        let mut stored = Vec::with_capacity(rows.len());
+        for row in rows {
+            let data = serde_json::to_vec(&row).map_err(|_| ErrorCode::IncompatibleVersion)?;
+            bytes += data.len();
+            if bytes > 16 * 1024 * 1024 {
+                return Err(size_error);
+            }
+            if kind == PageKind::ChunkedEvents && data.len() > MAX_FRAME_BYTES - 1024 {
+                let id = row["id"]
+                    .as_str()
+                    .filter(|id| bounded(id, 256))
+                    .ok_or(ErrorCode::IncompatibleVersion)?;
+                stored.push(Row::Large {
+                    id: id.into(),
+                    digest: format!("{:x}", Sha256::digest(&data)),
+                    data,
+                });
+            } else {
+                stored.push(Row::Whole(row));
+            }
         }
         let key = uuid::Uuid::new_v4().simple().to_string();
         let snapshot = Snapshot {
             key,
             owner: owner.into(),
-            rows,
+            kind,
+            rows: stored,
             active,
             through,
             bytes,
         };
-        let page = Self::render(&snapshot, 0, limit, kind)?;
+        let page = Self::render(&snapshot, 0, 0, limit)?;
         while self.snapshots.len() >= 8 || self.bytes + bytes > 64 * 1024 * 1024 {
             if let Some(old) = self.snapshots.pop_front() {
                 self.bytes -= old.bytes;
@@ -181,12 +228,14 @@ impl Pages {
         owner: &str,
         cursor: &str,
         limit: usize,
-        kind: &str,
+        kind: PageKind,
     ) -> Result<Value, ErrorCode> {
         let (key, offset) = cursor.split_once('.').ok_or(ErrorCode::InvalidRequest)?;
         if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ErrorCode::InvalidRequest);
         }
+        let (offset, start) = offset.split_once('.').unwrap_or((offset, "0"));
+        let start = start.parse().map_err(|_| ErrorCode::InvalidRequest)?;
         let offset: usize = offset.parse().map_err(|_| ErrorCode::InvalidRequest)?;
         let snapshot = self
             .snapshots
@@ -196,31 +245,55 @@ impl Pages {
         if snapshot.owner != owner {
             return Err(ErrorCode::PermissionDenied);
         }
-        if offset >= snapshot.rows.len() {
+        if offset >= snapshot.rows.len() || snapshot.kind != kind {
             return Err(ErrorCode::InvalidRequest);
         }
-        Self::render(snapshot, offset, limit, kind)
+        Self::render(snapshot, offset, start, limit)
     }
     fn render(
         snapshot: &Snapshot,
         offset: usize,
+        start: usize,
         limit: usize,
-        kind: &str,
     ) -> Result<Value, ErrorCode> {
         if !(1..=100).contains(&limit) {
             return Err(ErrorCode::InvalidRequest);
         }
+        let kind = if snapshot.kind == PageKind::Sessions {
+            "sessions"
+        } else {
+            "events"
+        };
         let mut page = json!({kind:[],"nextCursor":null});
         if kind == "events" {
             page["active"] = json!(snapshot.active);
             page["throughSequence"] = json!(snapshot.through);
         }
+        if let Some(Row::Large { id, digest, data }) = snapshot.rows.get(offset) {
+            if start >= data.len() || !start.is_multiple_of(CHUNK_BYTES) {
+                return Err(ErrorCode::InvalidRequest);
+            }
+            let end = (start + CHUNK_BYTES).min(data.len());
+            page["eventChunk"] = json!({"id":id,"offset":start,"byteLength":data.len(),"sha256":digest,"data":STANDARD.encode(&data[start..end])});
+            if end < data.len() {
+                page["nextCursor"] = json!(format!("{}.{}.{}", snapshot.key, offset, end));
+            } else if offset + 1 < snapshot.rows.len() {
+                page["nextCursor"] = json!(format!("{}.{}", snapshot.key, offset + 1));
+            }
+            return Ok(page);
+        }
+        if start != 0 {
+            return Err(ErrorCode::InvalidRequest);
+        }
         let end = snapshot.rows.len().min(offset + limit);
         for index in offset..end {
+            let Row::Whole(row) = &snapshot.rows[index] else {
+                break;
+            };
             page[kind]
                 .as_array_mut()
                 .ok_or(ErrorCode::IncompatibleVersion)?
-                .push(snapshot.rows[index].clone());
+                .push(row.clone());
             page["nextCursor"] = if index + 1 < snapshot.rows.len() {
                 json!(format!("{}.{}", snapshot.key, index + 1))
             } else {
@@ -266,11 +339,34 @@ impl HistoryPages {
             snapshot.active,
             snapshot.through_sequence,
             limit,
-            "events",
+            PageKind::Events,
         )
     }
+    pub fn start_chunked(
+        &mut self,
+        session: &str,
+        snapshot: HistorySnapshot,
+        limit: usize,
+    ) -> Result<Value, ErrorCode> {
+        self.0.start(
+            session,
+            snapshot.events,
+            snapshot.active,
+            snapshot.through_sequence,
+            limit,
+            PageKind::ChunkedEvents,
+        )
+    }
+    pub fn page_chunked(
+        &self,
+        session: &str,
+        cursor: &str,
+        limit: usize,
+    ) -> Result<Value, ErrorCode> {
+        self.0.page(session, cursor, limit, PageKind::ChunkedEvents)
+    }
     pub fn page(&self, session: &str, cursor: &str, limit: usize) -> Result<Value, ErrorCode> {
-        self.0.page(session, cursor, limit, "events")
+        self.0.page(session, cursor, limit, PageKind::Events)
     }
     pub fn close(&mut self, session: &str) {
         self.0.remove(session);
@@ -280,9 +376,9 @@ impl HistoryPages {
 pub struct SessionPages(Pages);
 impl SessionPages {
     pub fn start(&mut self, rows: Vec<Value>, limit: usize) -> Result<Value, ErrorCode> {
-        self.0.start("", rows, false, 0, limit, "sessions")
+        self.0.start("", rows, false, 0, limit, PageKind::Sessions)
     }
     pub fn page(&self, cursor: &str, limit: usize) -> Result<Value, ErrorCode> {
-        self.0.page("", cursor, limit, "sessions")
+        self.0.page("", cursor, limit, PageKind::Sessions)
     }
 }

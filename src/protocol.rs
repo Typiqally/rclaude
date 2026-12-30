@@ -20,6 +20,10 @@ pub enum ErrorCode {
     InvalidRequest,
     #[error("request exceeds its size limit")]
     TooLarge,
+    #[error("history upstream response exceeds its size limit")]
+    HistoryUpstreamTooLarge,
+    #[error("history snapshot exceeds its size limit")]
+    HistorySnapshotTooLarge,
     #[error("official Claude login is required")]
     AuthenticationRequired,
     #[error("install a certificate-signed rclaude build before granting Keychain access")]
@@ -70,6 +74,8 @@ pub enum BrokerRequest {
         limit: usize,
     },
     ReadHistory {
+        #[serde(default, rename = "historyChunks")]
+        history_chunks: bool,
         version: u32,
         id: u64,
         #[serde(rename = "sessionId")]

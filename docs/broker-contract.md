@@ -23,7 +23,19 @@ client are retained; private thinking and provider metadata are excluded.
 
 Responses contain `events`, `nextCursor`, `active`, and `throughSequence`.
 Pages may contain fewer than the requested limit to fit the frame budget.
-Unrepresentable single events return `too_large`; they are never shortened.
+Legacy reads return `too_large` when one event exceeds a frame. A broker that
+advertises the optional `historyChunks` capability accepts `historyChunks: true`
+on every read in a snapshot. A large canonical event then occupies one or
+more pages with an empty `events` array and an `eventChunk` object containing
+the event `id`, byte `offset`, total `byteLength`, lowercase hexadecimal `sha256` of the
+whole encoded event, and base64 `data`. Each
+fragment carries 32 KiB of JSON bytes except the last. Decode UTF-8 only
+after joining all bytes. Require contiguous offsets, stable identity, size,
+activity, digest and sequence. Check the digest before decoding. A cursor may point inside an event. Never advance
+subscription state or publish partial history before full validation.
+The upstream HTTP body limit returns `history_upstream_too_large`.
+The aggregate history limit returns `history_snapshot_too_large`. Neither
+limit is relaxed by chunking. Live subscription frames remain unchanged.
 Truncated catch-up, looping upstream cursors, duplicate/out-of-order history,
 and failure to reach the captured high-water mark return `history_incomplete`.
 Expired snapshot cursors return an explicit error. Snapshots are bounded to
@@ -45,6 +57,10 @@ operations create or fork a session. The separate optional `create_session`
 operation is for explicitly new Bluedex conversations.
 
 ## Qualification
+
+The chunk extension has local fixture coverage only. The following historical
+results predate it. Re-run live checks before drawing conclusions about the
+number of previously oversized histories that are now readable.
 
 On 2026-10-09, 36 Rust and six installer tests passed, including all-client
 fixtures, immutable snapshot paging, catch-up failures, UUID echo and replay
